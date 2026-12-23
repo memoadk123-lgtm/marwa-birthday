@@ -1,12 +1,14 @@
-/* Sound: every effect is synthesised with Web Audio, so there are no files to load.
-   Nothing plays until the first tap, which is also what iPhone requires. */
+/* Sound: music and effects are synthesised with Web Audio, so there are no files
+   to load. Nothing plays before the first tap, which is also what iPhone requires.
+   Music and effects each have their own switch. */
 (function () {
   'use strict';
   const BD = window.BD;
-  const KEY = 'bd-sound';
-  let ctx = null, out = null, tune = null, noise = null;
-  let on = true;
-  try { on = localStorage.getItem(KEY) !== 'off'; } catch (_) { /* storage blocked */ }
+  const KEYS = { music: 'marwa18-music', fx: 'marwa18-fx' };
+  const on = { music: true, fx: true };
+  for (const k of ['music', 'fx']) { try { on[k] = localStorage.getItem(KEYS[k]) !== 'off'; } catch (_) { /* storage blocked */ } }
+  let ctx = null, out = null, musicBus = null, loopGain = null, loopNode = null, loopBuffer = null, tune = null, noise = null;
+  let wanted = false, rendering = false;
 
   function build() {
     if (ctx) return true;
@@ -14,10 +16,11 @@
     if (!AC) return false;
     try {
       ctx = new AC();
-      out = ctx.createGain();
-      out.gain.value = on ? .8 : 0;
       const comp = ctx.createDynamicsCompressor();
-      out.connect(comp); comp.connect(ctx.destination);
+      comp.connect(ctx.destination);
+      out = ctx.createGain(); out.gain.value = on.fx ? .8 : 0; out.connect(comp);
+      musicBus = ctx.createGain(); musicBus.gain.value = on.music ? .8 : 0; musicBus.connect(comp);
+      loopGain = ctx.createGain(); loopGain.gain.value = 0; loopGain.connect(musicBus);
       noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
       const d = noise.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
@@ -29,7 +32,7 @@
     const p = ctx.resume();
     if (p && p.catch) p.catch(() => {});
   }
-  const ready = () => on && ctx && ctx.state !== 'closed';
+  const ready = () => on.fx && ctx && ctx.state !== 'closed';
 
   function env(node, t, a, peak, d) {
     const g = ctx.createGain();
@@ -71,6 +74,9 @@
     pen(t) { hiss(t, .035, .035, 'bandpass', 4200 + Math.random() * 1800, 3600, 2.5, .004); },
     swirl(t) { hiss(t, 2, .11, 'bandpass', 380, 3200, 1.1, .8); for (let i = 0; i < 9; i++) bell(1200 + Math.random() * 1800, t + .25 + i * .17, .7, .028); },
     bloom(t) { [392, 493.88, 587.33, 783.99, 987.77].forEach((f, i) => bell(f, t + i * .13, 2.1, .095)); },
+    touch(t) { bell([1046.5, 1174.7, 1318.5, 1568, 1760][(Math.random() * 5) | 0], t, .9, .05); },
+    ribbon(t) { hiss(t, .5, .09, 'bandpass', 2400, 5200, 1.1, .16); },
+    wish(t) { [659.25, 783.99, 987.77, 1174.7, 1568].forEach((f, i) => bell(f, t + i * .16, 2.2, .075)); },
     petal(t) { bell(1568 + Math.random() * 500, t, .6, .045); },
     cake(t) { [349.23, 440, 523.25, 698.46].forEach((f, i) => bell(f, t + i * .1, 1.6, .11)); },
     light(t) { hiss(t, .16, .1, 'bandpass', 1800, 4600, .9, .03); bell(1318.5, t + .06, .5, .04); },
@@ -92,7 +98,58 @@
     [60, .75], [60, .25], [72, 1], [69, 1], [65, 1], [64, 1], [62, 1], [70, .75], [70, .25], [69, 1], [65, 1], [67, 1], [65, 2]];
   const BASS = [[1, 53, 57], [4, 48, 55], [7, 48, 55], [10, 53, 57], [13, 53, 57], [16, 50, 58], [19, 53, 57], [21, 48, 58], [22, 53, 57]];
 
+  /* The quiet background piece: eight original bars, rendered once into a loop. */
+  const BAR = 3.4, BARS = [[41, [65, 69, 72, 76]], [40, [64, 67, 72, 76]], [38, [62, 65, 69, 77]], [46, [62, 65, 70, 74]], [45, [60, 65, 69, 72]], [43, [58, 62, 67, 74]], [46, [58, 62, 65, 70]], [48, [60, 64, 67, 72]]];
+  const RIFF = [0, 1, 2, 3, 2, 1, 2, 3];
+  async function renderLoop() {
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC || loopBuffer || rendering) return;
+    rendering = true;
+    try {
+      const rate = ctx.sampleRate, len = Math.round(BAR * BARS.length * rate), tail = Math.round(rate * 3.5);
+      const off = new OAC(1, len + tail, rate);
+      const note = (f, t, d, vol, a) => {
+        const o = off.createOscillator(), g = off.createGain();
+        o.frequency.value = f; g.gain.setValueAtTime(.0001, t);
+        g.gain.exponentialRampToValueAtTime(vol, t + a); g.gain.exponentialRampToValueAtTime(.0001, t + a + d);
+        o.connect(g); g.connect(off.destination); o.start(t); o.stop(t + a + d + .05);
+      };
+      BARS.forEach(([bass, ch], b) => {
+        const t = b * BAR;
+        note(HZ(bass), t, 3.1, .085, .05); note(HZ(bass + 12), t, 2.6, .035, .05);
+        for (const n of ch.slice(0, 3)) { note(HZ(n - 12), t, 2.4, .020, 1); note(HZ(n - 12) * 1.004, t, 2.4, .016, 1.1); }
+        RIFF.forEach((q, i) => {
+          const f = HZ(ch[q] + 12), u = t + i * BAR / 8, v = i % 4 ? .036 : .056;
+          note(f, u, 1.5, v, .006); note(f * 2.003, u, .8, v * .35, .006); note(f * 5.01, u, .2, v * .13, .004);
+        });
+      });
+      const buf = await off.startRendering(), data = buf.getChannelData(0);
+      // Fold the last notes back over the start, so the loop has no seam.
+      const loop = ctx.createBuffer(1, len, rate), d = loop.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = data[i] + (i < tail ? data[len + i] : 0);
+      loopBuffer = loop;
+      if (wanted) startLoop();
+    } catch (_) { /* no background music on this device */ }
+    rendering = false;
+  }
+  function startLoop() {
+    wanted = true;
+    if (!ctx || ctx.state === 'closed') return;
+    if (!loopBuffer) { renderLoop(); return; }
+    if (!loopNode) {
+      loopNode = ctx.createBufferSource();
+      loopNode.buffer = loopBuffer; loopNode.loop = true; loopNode.connect(loopGain); loopNode.start();
+    }
+    fadeLoop(tune ? 0 : 1, 2);
+  }
+  function fadeLoop(to, s) {
+    if (!loopGain) return;
+    const t = ctx.currentTime, g = loopGain.gain;
+    g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(to, t + s);
+  }
+  let back = 0;
   function stopSong(fade) {
+    clearTimeout(back);
     if (!tune || !ctx) return;
     const g = tune; tune = null;
     const t = ctx.currentTime, d = fade || .25;
@@ -100,23 +157,27 @@
     g.gain.setValueAtTime(Math.max(.0001, g.gain.value), t);
     g.gain.linearRampToValueAtTime(0, t + d);
     setTimeout(() => { try { g.disconnect(); } catch (_) { /* already gone */ } }, d * 1000 + 60);
+    if (wanted) fadeLoop(1, 2.5);
   }
 
   BD.sound = {
-    get on() { return on; },
+    is: k => on[k],
     // Call from a tap: iPhone only lets sound begin there.
-    unlock() { if (on && build()) wake(); },
+    unlock() { if ((on.music || on.fx) && build()) wake(); },
     play(name) {
       if (!ready() || !play[name]) return;
       wake();
       try { play[name](ctx.currentTime + .01); } catch (_) { /* a missed sound never stops the show */ }
     },
+    startMusic() { wanted = true; if (on.music && build()) startLoop(); },
+    stopMusic(s) { wanted = false; stopSong(s || .4); if (ctx) fadeLoop(0, s || .6); },
     song(rich) {
       stopSong();
       if (!ctx || ctx.state === 'closed') return;
       try {
-        const bus = ctx.createGain(); bus.gain.value = rich ? .85 : .6; bus.connect(out); tune = bus;
-        const beat = rich ? .44 : .52, t0 = ctx.currentTime + .15;
+        const bus = ctx.createGain(); bus.gain.value = rich ? .85 : .6; bus.connect(musicBus); tune = bus;
+        fadeLoop(0, .5);
+        const beat = rich ? .44 : .52, t0 = ctx.currentTime + .35;
         let b = 0;
         for (const [n, len] of SONG) {
           bell(HZ(n + 12), t0 + b * beat, 1.1 + len * .3, .15, bus);
@@ -124,23 +185,25 @@
           b += len;
         }
         for (const [at, a, c] of BASS) { bell(HZ(a), t0 + at * beat, 1.5, .09, bus); bell(HZ(c), t0 + (at + 1) * beat, 1.1, .055, bus); bell(HZ(c), t0 + (at + 2) * beat, 1.1, .055, bus); }
+        back = setTimeout(() => { if (tune === bus) stopSong(.5); }, (b * beat + 2.2) * 1000);
       } catch (_) { /* silent fallback */ }
     },
     stopSong,
-    toggle() {
-      on = !on;
-      try { localStorage.setItem(KEY, on ? 'on' : 'off'); } catch (_) { /* storage blocked */ }
-      if (on) { build(); wake(); }
-      if (ctx && out) out.gain.setTargetAtTime(on ? .8 : 0, ctx.currentTime, .04);
-      return on;
+    toggle(k) {
+      on[k] = !on[k];
+      try { localStorage.setItem(KEYS[k], on[k] ? 'on' : 'off'); } catch (_) { /* storage blocked */ }
+      if (on[k]) { build(); wake(); if (k === 'music' && wanted) startLoop(); }
+      const bus = k === 'music' ? musicBus : out;
+      if (ctx && bus) bus.gain.setTargetAtTime(on[k] ? .8 : 0, ctx.currentTime, .05);
+      return on[k];
     },
-    state: () => (ctx ? ctx.state : 'none')
+    state: () => ({ ctx: ctx ? ctx.state : 'none', loop: !!loopNode, tune: !!tune, wanted })
   };
 
   // After a phone call or a switch of apps, iPhone leaves audio suspended.
   document.addEventListener('visibilitychange', () => {
     if (!ctx || ctx.state === 'closed') return;
-    if (document.hidden) { const p = ctx.suspend(); if (p && p.catch) p.catch(() => {}); } else if (on) wake();
+    if (document.hidden) { const p = ctx.suspend(); if (p && p.catch) p.catch(() => {}); } else wake();
   });
-  document.addEventListener('pointerup', () => { if (on) wake(); });
+  document.addEventListener('pointerup', () => { if (ctx) wake(); });
 })();

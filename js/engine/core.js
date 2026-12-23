@@ -61,12 +61,16 @@
 
   /* ---------- sizes ---------- */
   const canvas = document.getElementById('stage');
-  BD.view = { w: 1, h: 1, top: 64, bottom: 90 };
+  BD.view = { w: 1, h: 1 };
   let renderer = null, scene = null, camera = null, ratio = 1;
   const FOV = 32;
   const TAN = Math.tan(FOV * Math.PI / 360);
   // Shared by every shader: seconds, and pixels per world unit at distance 1.
-  BD.U = { time: { value: 0 }, px: { value: 800 } };
+  BD.U = {
+    time: { value: 0 }, px: { value: 800 },
+    // Finger or mouse in clip space, how strongly it pushes, and the screen shape.
+    ptr: { value: new Float32Array([9, 9]) }, push: { value: 0 }, asp: { value: 1 }
+  };
 
   function resize() {
     const w = Math.max(1, window.innerWidth), h = Math.max(1, window.innerHeight);
@@ -77,6 +81,7 @@
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       BD.U.px.value = h * ratio / (2 * TAN);
+      BD.U.asp.value = w / h;
     }
     if (BD.onResize) BD.onResize();
   }
@@ -84,7 +89,7 @@
   /* ---------- camera framing ----------
      Each scene names the box it needs in view. The box is fitted into the part of
      the screen that the buttons leave free, whatever the screen shape. */
-  const frame = { x: 0, y: 0, z: 0, w: 4, h: 4, pitch: 0, yaw: 0, top: 64, bottom: 90 };
+  const frame = { x: 0, y: 0, z: 0, w: 4, h: 4, pitch: 0, yaw: 0, top: 64, bottom: 90, left: 0, right: 0 };
   BD.frame = frame;
   BD.frameTo = (to, dur) => {
     const from = Object.assign({}, frame);
@@ -92,65 +97,83 @@
     if (!dur) { Object.assign(frame, to); return Promise.resolve(); }
     return BD.tween(dur, k => { for (const n of keys) frame[n] = lerp(from[n], to[n], k); });
   };
-  const sway = { x: 0, y: 0 };
-  function placeCamera(dt) {
-    const v = BD.view, free = Math.max(120, v.h - frame.top - frame.bottom);
-    const d = Math.max(frame.h / (2 * TAN) * v.h / free, frame.w / (2 * TAN * camera.aspect));
+  const right = window.THREE ? new T.Vector3() : null;
+  function placeCamera() {
+    const v = BD.view, free = Math.max(120, v.h - frame.top - frame.bottom), wide = Math.max(120, v.w - frame.left - frame.right);
+    const d = Math.max(frame.h / (2 * TAN) * v.h / free, frame.w / (2 * TAN * camera.aspect) * v.w / wide);
     const seen = 2 * d * TAN;
-    const shift = (frame.bottom - frame.top) / 2 / v.h * seen;
-    const s = BD.env.reduced ? 0 : 1, t = BD.U.time.value;
-    sway.x = Math.sin(t * .31) * .018 * s * BD.swayAmount;
-    sway.y = Math.cos(t * .23) * .012 * s * BD.swayAmount;
-    const p = frame.pitch + sway.y, y = frame.yaw + sway.x;
-    camera.position.set(
-      frame.x + d * Math.sin(y) * Math.cos(p),
-      frame.y - shift * Math.cos(p) + d * Math.sin(p),
-      frame.z + shift * Math.sin(p) + d * Math.cos(y) * Math.cos(p));
-    camera.lookAt(frame.x, frame.y - shift * Math.cos(p), frame.z + shift * Math.sin(p));
+    const up = (frame.bottom - frame.top) / 2 / v.h * seen, side = (frame.left - frame.right) / 2 / v.w * seen * camera.aspect;
+    const s = BD.env.reduced ? 0 : BD.swayAmount, t = BD.U.time.value;
+    const p = frame.pitch + Math.cos(t * .23) * .012 * s, y = frame.yaw + Math.sin(t * .31) * .018 * s;
+    right.set(Math.cos(y), 0, -Math.sin(y));
+    const tx = frame.x + up * Math.sin(p) * Math.sin(y) - right.x * side, ty = frame.y - up * Math.cos(p), tz = frame.z + up * Math.sin(p) * Math.cos(y) - right.z * side;
+    camera.position.set(tx + d * Math.sin(y) * Math.cos(p), ty + d * Math.sin(p), tz + d * Math.cos(y) * Math.cos(p));
+    camera.lookAt(tx, ty, tz);
     camera.updateMatrixWorld();
   }
   BD.swayAmount = 1;
 
-  /* ---------- touch and mouse ---------- */
-  const spin = { x: 0, y: 0, vx: 0, vy: 0, held: false };
+  /* ---------- touch and mouse ----------
+     spin.x turns the object on show. "home" eases back to the front; "free" keeps
+     whatever angle it was left at, for the full 360 degree bouquet. */
+  const spin = { x: 0, y: 0, vx: 0, held: false, free: false, idle: 0 };
   BD.spin = spin;
-  BD.onTap = null;
+  BD.resetSpin = free => { spin.x = spin.y = spin.vx = 0; spin.idle = 0; spin.free = !!free; };
+  BD.onTap = null; BD.onHover = null; BD.onTouch = null;
   let down = null;
+  function point(e) {
+    BD.U.ptr.value[0] = e.clientX / BD.view.w * 2 - 1;
+    BD.U.ptr.value[1] = 1 - e.clientY / BD.view.h * 2;
+    BD.U.push.value = Math.min(1, BD.U.push.value + .35);
+    if (BD.onTouch) BD.onTouch(e.clientX, e.clientY, e.type === 'pointerdown');
+  }
   canvas.addEventListener('pointerdown', e => {
     if (!e.isPrimary) return;
     down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, t: performance.now(), far: 0 };
-    spin.held = true;
+    spin.held = true; spin.vx = 0;
+    point(e);
     try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
   });
   canvas.addEventListener('pointermove', e => {
-    if (!down || !e.isPrimary) return;
+    if (!e.isPrimary) return;
+    point(e);
+    if (!down) { if (e.pointerType === 'mouse' && BD.onHover) BD.onHover(e.clientX, e.clientY); return; }
     const dx = e.clientX - down.lx, dy = e.clientY - down.ly;
     down.lx = e.clientX; down.ly = e.clientY;
     down.far = Math.max(down.far, Math.hypot(e.clientX - down.x, e.clientY - down.y));
     if (down.far > 8) {
-      spin.x += dx * .009; spin.vx = dx * .5;
-      spin.y = clamp(spin.y + dy * .005, -.5, .5); spin.vy = 0;
+      // One full sweep across a phone is about one full turn.
+      const k = Math.PI * 2 / Math.min(560, Math.max(320, BD.view.w));
+      spin.x += dx * k; spin.vx = spin.vx * .6 + dx * k * 60 * .4;
+      spin.y = clamp(spin.y + dy * .004, -.45, .45);
     }
   });
   const lift = e => {
     if (!down || !e.isPrimary) return;
-    const tap = e.type === 'pointerup' && down.far < 10 && performance.now() - down.t < 600;
-    const at = down;
-    down = null; spin.held = false;
+    const at = down, tap = e.type === 'pointerup' && at.far < 10 && performance.now() - at.t < 600;
+    down = null; spin.held = false; spin.idle = 0;
+    if (e.type === 'pointercancel') spin.vx = 0;
+    spin.vx = clamp(spin.vx, -7, 7);
     if (tap && BD.onTap) BD.onTap(at.x, at.y);
   };
   canvas.addEventListener('pointerup', lift);
   canvas.addEventListener('pointercancel', lift);
+  canvas.addEventListener('pointerleave', () => { canvas.style.cursor = ''; });
   canvas.addEventListener('touchmove', e => { if (e.cancelable) e.preventDefault(); }, { passive: false });
   document.addEventListener('gesturestart', e => e.preventDefault());
 
   function runSpin(dt) {
-    if (spin.held) return;
-    spin.x += spin.vx * dt; spin.vx *= Math.exp(-3 * dt);
-    // Ease back to the front by the shortest way round.
-    const home = Math.round(spin.x / (Math.PI * 2)) * Math.PI * 2;
-    spin.x += (home - spin.x) * (1 - Math.exp(-.9 * dt));
+    BD.U.push.value *= Math.exp(-1.7 * dt);
+    if (spin.held) { spin.vx *= Math.exp(-9 * dt); return; }
+    spin.idle += dt;
+    spin.x += spin.vx * dt; spin.vx *= Math.exp(-2.2 * dt);
     spin.y += -spin.y * (1 - Math.exp(-1.5 * dt));
+    if (spin.free) {
+      if (!BD.env.reduced) spin.x += .16 * smooth(1.5, 4, spin.idle) * dt;
+    } else {
+      const home = Math.round(spin.x / (Math.PI * 2)) * Math.PI * 2;
+      spin.x += (home - spin.x) * (1 - Math.exp(-.9 * dt));
+    }
   }
 
   // World point to CSS pixels.
@@ -168,6 +191,10 @@
 
   /* ---------- shared GLSL and textures ---------- */
   BD.glsl = {
+    // Moves a point aside when a finger or the mouse comes near it.
+    push: `uniform vec2 uPtr; uniform float uPush,uAsp;
+      vec4 nudge(vec4 c){ vec2 n=c.xy/c.w, d=(n-uPtr)*vec2(uAsp,1.); float l=length(d)+.001;
+        float f=exp(-l*l*9.)*uPush*.16; c.xy+=(d/l)/vec2(uAsp,1.)*f*c.w; return c; }`,
     noise: `
       float h13(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
       float vnoise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
@@ -232,79 +259,30 @@
 
   /* ---------- background ---------- */
   function makeBackdrop() {
-    const U = { uIn: { value: new T.Vector3() }, uOut: { value: new T.Vector3() }, uAsp: { value: 1 }, uTime: BD.U.time };
+    const blank = new T.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+    blank.needsUpdate = true;
+    const U = { uIn: { value: new T.Vector3() }, uOut: { value: new T.Vector3() }, uAsp: BD.U.asp, uSky: { value: blank }, uSkyOn: { value: 0 }, uFlash: { value: new T.Vector3() } };
     const m = new T.Mesh(new T.PlaneGeometry(2, 2), new T.ShaderMaterial({
       uniforms: U, depthTest: false, depthWrite: false,
       vertexShader: 'varying vec2 vP; void main(){ vP=position.xy; gl_Position=vec4(position.xy,1.,1.); }',
-      fragmentShader: `varying vec2 vP; uniform vec3 uIn,uOut; uniform float uAsp;
+      fragmentShader: `varying vec2 vP; uniform vec3 uIn,uOut,uFlash; uniform float uAsp,uSkyOn; uniform sampler2D uSky;
         float h(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
         void main(){ vec2 q=vP-vec2(0.,.12); q.x*=min(uAsp,1.25);
           float d=smoothstep(0.,1.45,length(q));
-          vec3 c=mix(uIn,uOut,d); c+=(h(gl_FragCoord.xy)-.5)/200.;
+          vec3 c=mix(uIn,uOut,d);
+          if(uSkyOn>.001){ vec3 s=texture2D(uSky,vec2(vP.x*.5+.5,.5-vP.y*.5)).rgb; s=max(s-.035,0.)*1.04;
+            c+=(s+uFlash*(1.-d*.55))*uSkyOn; }
+          c+=(h(gl_FragCoord.xy)-.5)/200.;
           gl_FragColor=vec4(c,1.); }`
     }));
     m.renderOrder = -100; m.frustumCulled = false;
     scene.add(m);
+    BD.sky = U;
     BD.backdrop = (a, b, dur) => {
       const f = U.uIn.value.clone(), g = U.uOut.value.clone();
       const A = new T.Vector3(...a), B = new T.Vector3(...b);
       if (!dur) { U.uIn.value.copy(A); U.uOut.value.copy(B); return Promise.resolve(); }
       return BD.tween(dur, k => { U.uIn.value.lerpVectors(f, A, k); U.uOut.value.lerpVectors(g, B, k); });
-    };
-    BD.onFrame(() => { U.uAsp.value = camera.aspect; });
-  }
-
-  // Slow drifting motes of gold, always present; plus large soft party lights.
-  function makeDust() {
-    const n = BD.env.lite ? 170 : 280, R = rng(11);
-    const p = new Float32Array(n * 3), s = new Float32Array(n * 2);
-    for (let i = 0; i < n; i++) {
-      p[i * 3] = (R() - .5) * 16; p[i * 3 + 1] = (R() - .5) * 13; p[i * 3 + 2] = -7 + R() * 9;
-      s[i * 2] = R(); s[i * 2 + 1] = .012 + R() * R() * .035;
-    }
-    const g = new T.BufferGeometry();
-    g.setAttribute('position', new T.BufferAttribute(p, 3));
-    g.setAttribute('aS', new T.BufferAttribute(s, 2));
-    const pts = new T.Points(g, new T.ShaderMaterial({
-      uniforms: { uTime: BD.U.time, uPx: BD.U.px }, transparent: true, depthWrite: false, blending: T.AdditiveBlending,
-      vertexShader: `attribute vec2 aS; uniform float uTime,uPx; varying float vA; varying float vK;
-        void main(){ vec3 p=position; p.y=mod(p.y+6.5+uTime*(.05+aS.x*.12),13.)-6.5; p.x+=sin(uTime*.3+aS.x*40.)*.25;
-          vec4 mv=modelViewMatrix*vec4(p,1.); gl_Position=projectionMatrix*mv;
-          gl_PointSize=max(1.5,aS.y*uPx/-mv.z);
-          vA=(.25+.75*pow(.5+.5*sin(uTime*(.6+aS.x*2.)+aS.x*60.),3.))*smoothstep(6.5,4.5,abs(p.y)); vK=aS.x; }`,
-      fragmentShader: `varying float vA; varying float vK; void main(){ float d=length(gl_PointCoord-.5)*2.; if(d>1.) discard;
-          vec3 c=mix(vec3(1.,.78,.42),vec3(1.,.62,.74),step(.72,vK)); gl_FragColor=vec4(c*vA*(1.-d)*.85,1.); }`
-    }));
-    pts.frustumCulled = false; pts.renderOrder = -50;
-    scene.add(pts);
-
-    const bn = BD.env.lite ? 26 : 40, bp = new Float32Array(bn * 3), bs = new Float32Array(bn * 2);
-    for (let i = 0; i < bn; i++) {
-      bp[i * 3] = (R() - .5) * 17; bp[i * 3 + 1] = (R() - .38) * 11; bp[i * 3 + 2] = -7 - R() * 4;
-      bs[i * 2] = R(); bs[i * 2 + 1] = .25 + R() * .75;
-    }
-    const bg = new T.BufferGeometry();
-    bg.setAttribute('position', new T.BufferAttribute(bp, 3));
-    bg.setAttribute('aS', new T.BufferAttribute(bs, 2));
-    const amount = { value: 0 };
-    const bokeh = new T.Points(bg, new T.ShaderMaterial({
-      uniforms: { uTime: BD.U.time, uPx: BD.U.px, uK: amount }, transparent: true, depthWrite: false, blending: T.AdditiveBlending,
-      vertexShader: `attribute vec2 aS; uniform float uTime,uPx,uK; varying float vA; varying float vK;
-        void main(){ vec3 p=position; p.x+=sin(uTime*.12+aS.x*30.)*.5; p.y+=cos(uTime*.1+aS.x*20.)*.3;
-          vec4 mv=modelViewMatrix*vec4(p,1.); gl_Position=projectionMatrix*mv; gl_PointSize=min(240.,aS.y*uPx/-mv.z);
-          vA=uK*(.35+.65*(.5+.5*sin(uTime*.7+aS.x*50.))); vK=aS.x; }`,
-      fragmentShader: `varying float vA; varying float vK; void main(){ float d=length(gl_PointCoord-.5)*2.; if(d>1.) discard;
-          float a=smoothstep(1.,.82,d)*(.55+.45*smoothstep(.4,.95,d));
-          vec3 c=vK<.45?vec3(1.,.72,.34):vec3(1.,.44,.62); gl_FragColor=vec4(c*a*vA*.2,1.); }`
-    }));
-    bokeh.frustumCulled = false; bokeh.renderOrder = -60; bokeh.visible = false;
-    scene.add(bokeh);
-    BD.bokeh = (to, dur) => {
-      const from = amount.value;
-      bokeh.visible = true;
-      const set = k => { amount.value = lerp(from, to, k); bokeh.visible = amount.value > .002; };
-      if (!dur) { set(1); return Promise.resolve(); }
-      return BD.tween(dur, set);
     };
   }
 
@@ -354,11 +332,11 @@
     ratio = Math.min(window.devicePixelRatio || 1, 2);
     BD.renderer = renderer; BD.scene = scene; BD.camera = camera;
     BD.gl = true;
-    makeStudio(); makeBackdrop(); makeDust();
+    makeStudio(); makeBackdrop(); BD.makeSky();
 
     const key = new T.DirectionalLight(0xfff0dc, 1.7); key.position.set(-3.5, 5, 6);
-    const rim = new T.DirectionalLight(0xff9dbb, .8); rim.position.set(5, 2.5, -3);
-    const sky = new T.HemisphereLight(0xffe6dc, 0x3a1420, .45);
+    const rim = new T.DirectionalLight(0xc79bff, .9); rim.position.set(5, 2.5, -3);
+    const sky = new T.HemisphereLight(0xffeaf2, 0x2c1640, .48);
     scene.add(key, rim, sky);
     BD.lights = { key, rim, sky };
 
@@ -387,7 +365,7 @@
     if (!BD.gl || lost) return;
     try {
       runSpin(dt);
-      placeCamera(dt);
+      placeCamera();
       const t = BD.U.time.value;
       for (const fn of updates) fn(dt, t);
       renderer.render(scene, camera);
